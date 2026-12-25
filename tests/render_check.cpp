@@ -43,10 +43,6 @@ int main() {
                                       std::not_equal_to<uint16_t>()) != guarded.end() - 1);
         }
     }
-    state.host = pipkin::HostState::Asleep;
-    pipkin::render(state, 0, guarded.data() + 1);
-    assert(guarded.front() == 0xbeef && guarded.back() == 0xbeef);
-
     auto frame = [&](const pipkin::State& reading, uint64_t now) {
         std::vector<uint16_t> pixels(count);
         pipkin::render(reading, now, pixels.data());
@@ -119,13 +115,16 @@ int main() {
             }
         return changed;
     };
-    // The clock shows only on About and the sleep overlay.
+    // Only About shows the clock. Sleeping powers down without replacing the page.
     state.view_revision = 0;
     assert(frame(state, 0) == frame(state, 1000));
     assert(frame(state, 60000) == full);
     state.page = pipkin::Page::Overview;
     const auto overview = frame(state, 1000);
     assert(frame(state, 60000) == overview);
+    state.host = pipkin::HostState::Asleep;
+    assert(!pipkin::animation_active(state, 1000) && frame(state, 1000) == overview);
+    state.host = pipkin::HostState::Awake;
     state.about_open = true;
     assert(changes(frame(state, 1000), frame(state, 60000), 0, 30, right - 54)[0] > 0);
     state.about_open = false;
@@ -210,6 +209,13 @@ int main() {
     provider.session.freshness.observed_unix = 1800000000;
     provider.session.freshness.age_on_receipt_ms = 0;
     const auto observed_session = frame(state, 1000);
+    // Weekly unsupported must be distinct from both a second limit and a missing report.
+    provider.weekly.state = pipkin::AllowanceState::Metered;
+    provider.weekly.freshness = provider.session.freshness;
+    assert(frame(state, 1000) != observed_session);
+    provider.weekly.state = pipkin::AllowanceState::Unknown;
+    assert(frame(state, 1000) != observed_session);
+    provider.weekly.state = pipkin::AllowanceState::Unsupported;
     provider.session.freshness.observed_unix.reset();
     provider.session.freshness.age_on_receipt_ms.reset();
     assert(frame(state, 1000) != observed_session);
@@ -218,6 +224,44 @@ int main() {
     assert(frame(state, 1000) != without_claude);
     pipkin::render(state, 1000, guarded.data() + 1);
     assert(guarded.front() == 0xbeef && guarded.back() == 0xbeef);
+
+    // Omitted groups retain timestamps for ordering. Only visible readings can warn.
+    pipkin::State patched;
+    assert(pipkin::ingest(patched, "v=2 kind=clock unix=1800000000 tz=0", 0));
+    assert(pipkin::ingest(patched, "v=2 kind=usage provider=codex mode=full account=a "
+                                   "observed=1800000000 weekly=metered weekly_id=w weekly_used=200",
+                          0));
+    assert(pipkin::ingest(patched, "v=2 kind=usage provider=codex mode=patch account=a "
+                                   "observed=1800000360 weekly=metered weekly_id=w weekly_used=250",
+                          360000));
+    constexpr uint64_t now = 361000;
+    auto& data = patched.providers[0];
+    assert(pipkin::status_reading(data, now) == &data.weekly.freshness);
+    for (auto page : {pipkin::Page::Overview, pipkin::Page::Codex}) {
+        patched.page = page;
+        for (auto missing : {pipkin::AllowanceState::Unknown, pipkin::AllowanceState::Unsupported}) {
+            data.session.state = missing;
+            auto clean = patched;
+            clean.providers[0].session.freshness = {};
+            assert(frame(patched, now) == frame(clean, now));
+        }
+    }
+    // A real stale session must still warn and take precedence over a fresh weekly patch.
+    data.session.state = pipkin::AllowanceState::Metered;
+    data.session.used_tenths = 400;
+    auto fresh = patched;
+    fresh.providers[0].session.freshness = data.weekly.freshness;
+    assert(pipkin::status_reading(data, now) == &data.session.freshness);
+    assert(frame(patched, now) != frame(fresh, now));
+    patched.about_open = fresh.about_open = true;
+    assert(frame(patched, now) != frame(fresh, now));
+    data.session = {};
+    data.banked_resets = 2;
+    assert(pipkin::status_reading(data, now) == &data.banked_freshness);
+    data.weekly = {};
+    const auto balance_only = frame(patched, now);
+    data.banked_resets = 0;
+    assert(!pipkin::status_reading(data, now) && frame(patched, now) != balance_only);
 
     pipkin::State idle;
     idle.clock.anchor_unix = 1800000000;
@@ -285,8 +329,6 @@ int main() {
         assert(banded(state, now, 16) == frame(state, now));
     }
     assert(frame(state, 18500 + pipkin::kBootFinishMs) == blank);
-    state.host = pipkin::HostState::Asleep;
-    assert(!pipkin::animation_active(state, 1000) && frame(state, 1000) == frame(state, 2000));
     std::puts("Render bounds, remaining, reset visibility, reveal, clock, task dot, About and boot "
               "checks passed");
 }

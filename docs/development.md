@@ -71,10 +71,10 @@ scripts/check.sh
 accept every packet in it, so the two sides of the protocol cannot drift apart. After an
 intended protocol change, regenerate the fixture in the CLI repository and copy it here.
 
-The checks run the core, renderer and board helpers for both boards. CI builds
-normal and demo firmware for both boards on pull requests, pushes to `main` and
-version tags. Pushing a `v*` tag that
-matches `PROJECT_VER` in `CMakeLists.txt` also packages the firmware and creates a
+The checks cover the core, renderer, layout, redraw timing and board helpers
+for both boards. CI builds normal and demo firmware for both boards on pull
+requests, pushes to `main` and version tags. Pushing a `v*` tag that matches
+`PROJECT_VER` in `CMakeLists.txt` also packages the firmware and creates a
 draft release. The CYD keeps the release's original asset names, `firmware.json`
 and its images, which every 2.x CLI reads; the ES3C40P's are
 `firmware-es3c40p.json` and images ending `-es3c40p`, which CLI 2.1 and later use.
@@ -135,8 +135,10 @@ positions are scaled to match. Its fonts are Inter rasterized at 4/3 of each siz
 
 The renderer draws 16-row bands into a buffer (10 KB, or 15 KB on the 4-inch
 display) and sends only the bands that changed, using two DMA buffers so drawing
-and transfer overlap. The screen is
-re-evaluated once a second; unchanged frames send nothing. Page changes grow the
+and transfer overlap. Between animations, the firmware schedules the next frame
+when a visible label, reading age or task indicator can change. Input that
+changes the page or its data can trigger an earlier frame. Touch, serial and
+backlight updates continue while the renderer is idle. Page changes grow the
 gauges from empty over 650 ms, and a changed reading eases from the value on screen
 over the same time. The selected page is saved to flash only when it changes.
 
@@ -151,8 +153,9 @@ The CLI observes system sleep/resume and shutdown on macOS, Windows and Linux
 sleep during a background system wake. Startup runs at sign-in; pre-login boot
 waking is not provided by the current user services.
 
-While connected, stale readings dim to 20% after five stale minutes (ten minutes
-without a fresh observation), then turn off after fifteen stale minutes. Once the
+While connected, the screen dims to 20% when the newest visible reading is ten
+minutes old and turns off at twenty minutes. This includes positive reset
+balances. If the source time is unknown, dimming uses time since receipt. Once the
 backlight is off, the panel stops showing its frame until it wakes, so a
 still image such as the setup QR code can't leave a faint ghost on the LCD.
 Serial reception remains active while dark, so a host report can wake the display

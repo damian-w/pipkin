@@ -53,7 +53,7 @@ int layout(int v) {
                                                 : static_cast<int>(std::floor(v / kScale + 0.5f));
 }
 
-// Callers rule out the sleep screen and About first.
+// Callers rule out About first.
 bool revealing(const State& state, uint64_t now) {
     return state.view_revision > 0 && now >= state.page_entered_ms &&
            now - state.page_entered_ms < kTransitionMs;
@@ -381,12 +381,16 @@ void window_label(const Window& w, bool weekly, char* out, std::size_t length) {
     const char* name = weekly ? "Weekly" : "Session";
     const uint32_t usual = weekly ? 7 * 86400 : 5 * 3600;
     const uint32_t seconds = w.duration_seconds.value_or(usual);
-    if (seconds == usual || seconds % 3600 != 0)
+    if (seconds == usual)
         std::snprintf(out, length, "%s", name);
     else if (seconds % 86400 == 0)
         std::snprintf(out, length, "%s / %ud", name, static_cast<unsigned>(seconds / 86400));
-    else
+    else if (seconds % 3600 == 0)
         std::snprintf(out, length, "%s / %uh", name, static_cast<unsigned>(seconds / 3600));
+    else if (seconds % 60 == 0)
+        std::snprintf(out, length, "%s / %um", name, static_cast<unsigned>(seconds / 60));
+    else
+        std::snprintf(out, length, "%s / %us", name, static_cast<unsigned>(seconds));
 }
 
 void countdown(const State& state, const Window& w, uint64_t now, char* out, std::size_t length) {
@@ -437,16 +441,9 @@ const char* freshness(const ProviderData& p, uint64_t now) {
         return "App unsupported";
     if (p.app == AppState::Unavailable)
         return "App unavailable";
-    bool observed = false;
-    for (const auto* w : {&p.session, &p.weekly}) {
-        if (!w->freshness.observed_unix && w->state == AllowanceState::Unknown)
-            continue;
-        observed = true;
-        if (w->freshness.known_stale(now))
+    for (const auto* reading : visible_readings(p))
+        if (reading && reading->known_stale(now))
             return "Stale reading";
-    }
-    if (!observed)
-        return "Waiting for data";
     return nullptr;
 }
 
@@ -454,24 +451,16 @@ const char* connection(const State& state) {
     return state.host == HostState::Disconnected ? "Disconnected" : nullptr;
 }
 
+int pill_width(Canvas& c, const char* s) { return c.width(s, font::size11) + 12; }
+
 int pill(Canvas& c, int x, int middle, const char* s, uint16_t color) {
-    const int w = c.width(s, font::size11) + 12;
+    const int w = pill_width(c, s);
     c.round_rect(x, middle - 8, w, 16, 8, track);
     c.text(x + 6, middle - 7, s, font::size11, color);
     return w;
 }
 
-void banked(Canvas& c, const ProviderData& p, int index, int middle, uint64_t now) {
-    if (!p.banked_resets || *p.banked_resets == 0)
-        return;
-    char text[24];
-    std::snprintf(text, sizeof(text), "%u reset%s", static_cast<unsigned>(*p.banked_resets),
-                  *p.banked_resets == 1 ? "" : "s");
-    pill(c, 48 + c.width(provider_name(index), font::size14), middle, text,
-         p.banked_freshness.known_stale(now) ? caution : secondary);
-}
-
-void clock_text(Canvas& c, const State& state, uint64_t now, bool centred) {
+void clock_text(Canvas& c, const State& state, uint64_t now) {
     char value[16] = "--:--";
     if (auto time = unix_now(state, now)) {
         const auto second = local_time(state, *time) % 86400;
@@ -483,7 +472,7 @@ void clock_text(Canvas& c, const State& state, uint64_t now, bool centred) {
     const int digit = cell(size);
     const int colon = panel(4);
     const int span = digit * 4 + colon;
-    int x = centred ? (kDisplayWidth - span) / 2 : panel(kRight) - span;
+    int x = panel(kRight) - span;
     const int dot = panel(1);
     for (int i = 0; i < 5; ++i) {
         const int width = i == 2 ? colon : digit;
@@ -523,45 +512,70 @@ constexpr int kTaskGap = 3;
 constexpr int kTaskCountGap = 6;
 constexpr int kTaskDotLimit = 6;
 
-// One dot per observed task, drawn leftward from right as blocked, attention, then working;
-// past kTaskDotLimit each status shows one dot and its count. Returns the width used.
-int task_dots(Canvas& c, const State& state, int index, int right, int middle, uint64_t now) {
+// Reserve space from the right for task dots before placing the warning and reset balance.
+void provider_heading(Canvas& c, const State& state, int index, int y, uint64_t now,
+                      const char* warning) {
+    const int wrapped_top = std::max(4, y - 10);
+    const int wrapped_info = wrapped_top + kMarkSize + 1;
+    // Include the last fractional row of the rounded badge on the 4-inch panel.
+    if (c.bottom <= panel(wrapped_top - 1) || c.top > panel(wrapped_info + kMarkSize))
+        return;
+    const auto& p = state.providers[index];
     const auto& tasks = state.tasks[index];
-    if (!tasks_current(tasks, now))
-        return 0;
-    const struct {
+    struct Group {
         uint16_t count;
         uint16_t color;
-    } statuses[] = {{tasks.blocked, task_blocked},
-                    {tasks.attention, task_attention},
-                    {tasks.working, task_working}};
-    const bool counted = tasks.working + tasks.attention + tasks.blocked > kTaskDotLimit;
-    int x = right;
-    for (const auto& status : statuses)
-        for (int i = 0; i < (counted ? std::min<int>(status.count, 1) : status.count); ++i) {
-            if (x < right)
-                x -= counted ? kTaskCountGap : kTaskGap;
+        int x = 0;
+        char label[8]{};
+    } groups[] = {{tasks.blocked, task_blocked},
+                  {tasks.attention, task_attention},
+                  {tasks.working, task_working}};
+    int right = kRight;
+    if (tasks_current(tasks, now)) {
+        const bool counted = tasks.working + tasks.attention + tasks.blocked > kTaskDotLimit;
+        for (auto& group : groups) {
+            if (!group.count)
+                continue;
+            if (right < kRight)
+                right -= counted ? kTaskCountGap : kTaskGap;
             if (counted) {
-                char count[8];
-                std::snprintf(count, sizeof(count), "%u", static_cast<unsigned>(status.count));
-                x -= c.width(count, font::size11);
-                c.text(x, middle - 7, count, font::size11, secondary);
-                x -= 2;
+                std::snprintf(group.label, sizeof(group.label), "%u",
+                              static_cast<unsigned>(group.count));
+                right -= c.width(group.label, font::size11) + 2;
+                group.count = 1;
             }
-            x -= kTaskDot;
-            c.round_rect(x, middle - kTaskDot / 2, kTaskDot, kTaskDot, kTaskDot / 2.0f,
-                         status.color);
+            right -= group.count * (kTaskDot + kTaskGap) - kTaskGap;
+            group.x = right;
         }
-    return right - x;
-}
+        if (right < kRight)
+            right -= 10;
+    }
 
-void provider_heading(Canvas& c, const State& state, int index, int y, uint64_t now) {
-    const auto& p = state.providers[index];
-    provider_title(c, index, y);
-    banked(c, p, index, y + 8, now);
-    const int dots = task_dots(c, state, index, kRight, y + 8, now);
-    if (const char* status = freshness(p, now))
-        c.right(dots ? kRight - 10 - dots : kRight, y + 2, status, font::size11, caution);
+    char balance[24]{};
+    const unsigned resets = p.banked_resets.value_or(0);
+    if (resets)
+        std::snprintf(balance, sizeof(balance), "%u reset%s", resets, resets == 1 ? "" : "s");
+    const int badge_x = 48 + c.width(provider_name(index), font::size14);
+    const int warning_width = warning ? c.width(warning, font::size11) : 0;
+    // A second line fits above the window labels without moving either card or dial.
+    const bool wrap = badge_x + (resets ? pill_width(c, balance) + 8 : 0) + warning_width > right;
+    const int title_y = wrap ? wrapped_top : y;
+    const int info_y = wrap ? wrapped_info : y;
+    provider_title(c, index, title_y);
+    for (const auto& group : groups) {
+        if (!group.x)
+            continue;
+        for (int i = 0; i < group.count; ++i)
+            c.round_rect(group.x + i * (kTaskDot + kTaskGap), title_y + 8 - kTaskDot / 2,
+                         kTaskDot, kTaskDot, kTaskDot / 2.0f, group.color);
+        if (*group.label)
+            c.text(group.x + kTaskDot + 2, title_y + 1, group.label, font::size11, secondary);
+    }
+    if (resets)
+        pill(c, wrap ? 40 : badge_x, info_y + 8, balance,
+             p.banked_freshness.known_stale(now) ? caution : secondary);
+    if (warning)
+        c.right(wrap ? kRight : right, info_y + 2, warning, font::size11, caution);
 }
 
 void overview_window(Canvas& c, const State& state, int x, int y, int width, const Window& w,
@@ -576,7 +590,7 @@ void overview_window(Canvas& c, const State& state, int x, int y, int width, con
     const int baseline = y + (expanded ? 48 : 38);
     char reset[40];
     countdown(state, w, now, reset, sizeof(reset));
-    const auto reset_color = w.freshness.known_stale(now) ? caution : secondary;
+    const auto reset_color = usable(w) && w.freshness.known_stale(now) ? caution : secondary;
     if (metered(w)) {
         char value[16];
         percentage(w, now, progress, value, sizeof(value));
@@ -595,7 +609,7 @@ void overview_window(Canvas& c, const State& state, int x, int y, int width, con
 void provider_row(Canvas& c, const State& state, int index, int y, bool expanded, uint64_t now,
                   double progress) {
     const auto& p = state.providers[index];
-    provider_heading(c, state, index, y, now);
+    provider_heading(c, state, index, y, now, freshness(p, now));
     if (session_visible(p)) {
         overview_window(c, state, 16, y + 25, kColumnWidth, p.session, false, expanded, now,
                         progress);
@@ -622,7 +636,9 @@ void detail_window(Canvas& c, const State& state, const Window& w, bool weekly, 
                    const Dial& dial, uint64_t now, double progress) {
     char value[40];
     window_label(w, weekly, value, sizeof(value));
-    c.centered(cx, cy - dial.radius - 25, value, font::size14, secondary);
+    // A duration in seconds can have eight digits. Keep adjacent dial labels apart.
+    const auto& label = c.width(value, font::size14) > kColumnWidth ? font::size12 : font::size14;
+    c.centered(cx, cy - dial.radius - 25, value, label, secondary);
     c.gauge(cx, cy, dial.radius, w, now, progress);
     if (metered(w)) {
         percentage(w, now, progress, value, sizeof(value));
@@ -632,15 +648,13 @@ void detail_window(Canvas& c, const State& state, const Window& w, bool weekly, 
         c.centered(cx, cy - 7, state_label(w), font::size14, foreground);
     countdown(state, w, now, value, sizeof(value));
     c.centered(cx, cy + dial.radius * 7 / 10 + 12, value, font::size11,
-               w.freshness.known_stale(now) ? caution : secondary);
+               usable(w) && w.freshness.known_stale(now) ? caution : secondary);
 }
 
 void detail(Canvas& c, const State& state, uint64_t now, double progress) {
     const int index = effective_page(state) == Page::Codex ? 0 : 1;
     const auto& p = state.providers[index];
-    provider_title(c, index, 8);
-    banked(c, p, index, 16, now);
-    task_dots(c, state, index, kRight, 16, now);
+    provider_heading(c, state, index, 8, now, nullptr);
     const char* footer = connection(state);
     if (!footer)
         footer = freshness(p, now);
@@ -672,12 +686,7 @@ void short_age(uint64_t milliseconds, char* out, std::size_t length) {
 // Keep observation age distinct from receipt age when the source time is unknown.
 void provider_status(Canvas& c, const ProviderData& p, int index, int y, uint64_t now) {
     provider_title(c, index, y);
-    const auto& window = p.weekly.state == AllowanceState::Unknown ||
-                                 p.weekly.state == AllowanceState::Unsupported
-                             ? p.session
-                             : p.weekly;
-    const bool reported =
-        window.state != AllowanceState::Unknown && window.state != AllowanceState::Unsupported;
+    const auto* reading = status_reading(p, now);
     const char* shape = "No usage reported";
     if (p.app == AppState::Unsupported)
         shape = "Not supported on this computer";
@@ -685,31 +694,44 @@ void provider_status(Canvas& c, const ProviderData& p, int index, int y, uint64_
         shape = "Signed out";
     else if (p.app == AppState::Unavailable)
         shape = "App closed; showing last reading";
-    else if (reported) {
-        const auto session = p.session.state;
-        shape = session == AllowanceState::NoCap              ? "Weekly limit only"
-                : session == AllowanceState::NotStarted       ? "Session not started"
-                : session == AllowanceState::Unknown          ? "Session not reported"
-                : session == AllowanceState::Unsupported      ? "Session unsupported"
-                : p.weekly.state == AllowanceState::Unknown   ? "Weekly not reported"
-                                                              : "Session and weekly limits";
+    else if (reading && !usable(p.session) && !usable(p.weekly))
+        shape = "Banked resets only";
+    else if (reading) {
+        if (p.session.state == AllowanceState::NoCap)
+            shape = usable(p.weekly) ? "Weekly limit only" : "No session cap";
+        else if (p.session.state == AllowanceState::NotStarted)
+            shape = "Session not started";
+        else if (p.session.state == AllowanceState::Unknown)
+            shape = "Session not reported";
+        else if (p.session.state == AllowanceState::Unsupported)
+            shape = "Session unsupported";
+        else if (p.weekly.state == AllowanceState::Unknown)
+            shape = "Weekly not reported";
+        else if (p.weekly.state == AllowanceState::Unsupported)
+            shape = "Weekly unsupported";
+        else
+            shape = "Session and weekly limits";
     }
     c.text(40, y + 17, shape, font::size11, secondary);
-    if (!reported)
+    if (!reading)
         return;
+    const bool stale = reading->known_stale(now);
     char age[20] = "--";
     char text[40];
-    const auto observed = window.freshness.observation_age_ms(now);
+    const auto observed = reading->observation_age_ms(now);
     if (observed) {
         short_age(*observed, age, sizeof(age));
-        std::snprintf(text, sizeof(text), "Read %s ago", age);
+        const char* label = !stale                            ? "Read"
+                            : reading == &p.session.freshness ? "Session read"
+                            : reading == &p.weekly.freshness  ? "Weekly read"
+                                                               : "Resets read";
+        std::snprintf(text, sizeof(text), "%s %s ago", label, age);
     } else {
-        if (now >= window.freshness.received_ms)
-            short_age(now - window.freshness.received_ms, age, sizeof(age));
+        if (now >= reading->received_ms)
+            short_age(now - reading->received_ms, age, sizeof(age));
         std::snprintf(text, sizeof(text), "Received %s ago", age);
     }
-    c.right(kRight, y + 2, text, font::size11,
-            window.freshness.known_stale(now) ? caution : secondary);
+    c.right(kRight, y + 2, text, font::size11, stale ? caution : secondary);
 }
 
 void about(Canvas& c, const State& state, uint64_t now) {
@@ -751,8 +773,6 @@ constexpr int kBarMiddle = 160;
 constexpr float kPipRadius = 22;
 // Stop the bar here while waiting; keep the blinks running.
 constexpr uint64_t kBootHoldMs = 3680;
-constexpr uint64_t kBootHintMs = 8000;
-constexpr uint64_t kBootQrMs = kBootHintMs + 10000;
 constexpr uint64_t kBlinkMs = 240;
 
 struct Key {
@@ -942,6 +962,47 @@ bool boot_moving(const Boot& b, uint64_t now) {
 }
 } // namespace
 
+const Freshness* status_reading(const ProviderData& provider, uint64_t now_ms) {
+    // Keep the usual weekly age unless a stale group needs to explain the warning.
+    const auto readings = visible_readings(provider);
+    const auto [session, weekly, balance] = readings;
+    const auto* selected = weekly ? weekly : session ? session : balance;
+    uint64_t oldest = 0;
+    for (const auto* reading : readings) {
+        if (!reading)
+            continue;
+        const auto age = reading->observation_age_ms(now_ms);
+        if (age && *age >= kStaleAfterMs && *age > oldest) {
+            oldest = *age;
+            selected = reading;
+        }
+    }
+    return selected;
+}
+
+uint64_t next_countdown_ms(const State& state, const Window& window, uint64_t now_ms) {
+    if (!metered(window) || !window.reset_unix)
+        return UINT64_MAX;
+    const auto time = unix_now(state, now_ms);
+    if (!time)
+        return UINT64_MAX;
+    // Match countdown()'s rounding. At 1h 0m the label changes again in one second.
+    const int64_t left = *window.reset_unix - *time;
+    uint64_t seconds;
+    if (left <= 0)
+        seconds = kMaxUnix + 1 - *time; // "Awaiting refresh" until clock sync expires.
+    else if (left < 60)
+        seconds = left;
+    else if (left < 86400)
+        seconds = left % 60 + 1;
+    else if (left < 7 * 86400)
+        seconds = left - 86400 + 1; // The local day and time stay fixed until then.
+    else
+        seconds = left % 3600 + 1;
+    const uint64_t tick = now_ms - (now_ms - state.clock.anchor_ms) % 1000;
+    return std::min(UINT64_MAX - tick, seconds * 1000) + tick;
+}
+
 bool animation_active(const State& state, uint64_t now_ms) {
     if (state.host == HostState::Asleep || state.about_open)
         return false;
@@ -960,15 +1021,9 @@ void render(const State& state, uint64_t now_ms, uint16_t* pixels, int first_row
         return;
     Canvas c{pixels, first_row, first_row + rows};
     c.fill(0, 0, kDisplayWidth, kDisplayHeight, background);
-    if (state.host == HostState::Asleep) {
-        clock_text(c, state, now_ms, true);
-        c.centered(kCentre, 104, "Computer asleep", font::size14, foreground);
-        c.centered(kCentre, 128, "Pipkin wakes with it", font::size11, secondary);
-        return;
-    }
     if (state.about_open) {
         about(c, state, now_ms);
-        clock_text(c, state, now_ms, false);
+        clock_text(c, state, now_ms);
         return;
     }
     if (state.boot.active) {

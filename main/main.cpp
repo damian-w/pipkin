@@ -1,5 +1,6 @@
 #include "board.h"
 #include "display.h"
+#include "frame_schedule.h"
 #include "line_reader.h"
 #include "link.h"
 #include "pipkin/demo.h"
@@ -97,8 +98,7 @@ extern "C" void app_main() {
     display_init();
     pipkin::start_boot(state, now_ms());
     pipkin::LineReader reader;
-    uint64_t rendered_ms = 0;
-    bool dirty = true;
+    pipkin::FrameSchedule frames;
     int backlight = 0;
     bool panel_on = true;
     uint64_t faded_ms = now_ms();
@@ -114,8 +114,8 @@ extern "C" void app_main() {
             reader.push(bytes[i], [&](std::string_view line) {
                 if (line == pipkin::kIdentifyRequest) {
                     identity(state, now);
-                } else if (!kDemo && pipkin::ingest(state, line, now)) {
-                    dirty = true;
+                } else if (!kDemo) {
+                    frames.receive(state, line, now);
                 }
             });
         }
@@ -123,12 +123,10 @@ extern "C" void app_main() {
         int x = 0;
         int y = 0;
         const bool pressed = touch_read(x, y);
-        const auto previous_view = pipkin::effective_page(state);
         pipkin::touch(state, pressed, x, y, now);
         if (kDemo)
             pipkin::play_demo(state, now);
         pipkin::idle(state, now);
-        dirty = dirty || pipkin::effective_page(state) != previous_view;
         const auto page = state.page;
         if (page != saved_page) {
             if (settings != 0 &&
@@ -146,15 +144,8 @@ extern "C" void app_main() {
             display_power(true);
             panel_on = true;
         }
-        const bool frame_due =
-            pipkin::animation_active(state, now)
-                ? now - rendered_ms >= 33
-                : pipkin::animation_active(state, rendered_ms) || now / 1000 != rendered_ms / 1000;
-        if (awake && (dirty || frame_due)) {
+        if (frames.due(state, now, awake, kDemo))
             presenter.present(state, now);
-            rendered_ms = now;
-            dirty = false;
-        }
         // Fades toward the model's level at a full-range sweep per 400 ms.
         if (backlight != target) {
             const int step = std::max(1, static_cast<int>((now - faded_ms) * 1000 / 400));

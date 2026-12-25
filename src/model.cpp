@@ -59,6 +59,12 @@ bool usable(const Window& window) {
            window.state == AllowanceState::NotStarted;
 }
 
+std::array<const Freshness*, 3> visible_readings(const ProviderData& provider) {
+    return {usable(provider.session) ? &provider.session.freshness : nullptr,
+            usable(provider.weekly) ? &provider.weekly.freshness : nullptr,
+            provider.banked_resets.value_or(0) > 0 ? &provider.banked_freshness : nullptr};
+}
+
 void view_changed(State& state, uint64_t now_ms) {
     state.page_entered_ms = now_ms;
     ++state.view_revision;
@@ -78,8 +84,8 @@ bool provider_visible(const State& state, Provider provider) {
     const auto index = static_cast<std::size_t>(provider);
     if (index >= state.providers.size())
         return false;
-    const auto& data = state.providers[index];
-    return usable(data.session) || usable(data.weekly) || data.banked_resets.value_or(0) > 0;
+    const auto [session, weekly, banked] = visible_readings(state.providers[index]);
+    return session || weekly || banked;
 }
 
 VisiblePages visible_pages(const State& state) {
@@ -263,12 +269,11 @@ void idle(State& state, uint64_t now_ms) {
 std::optional<uint64_t> newest_reading_age_ms(const State& state, uint64_t now_ms) {
     std::optional<uint64_t> newest;
     for (const auto& provider : state.providers)
-        for (const auto* window : {&provider.session, &provider.weekly}) {
-            const auto& freshness = window->freshness;
-            if (window->state == AllowanceState::Unknown || now_ms < freshness.received_ms)
+        for (const auto* reading : visible_readings(provider)) {
+            if (!reading || now_ms < reading->received_ms)
                 continue;
             const uint64_t age =
-                freshness.observation_age_ms(now_ms).value_or(now_ms - freshness.received_ms);
+                reading->observation_age_ms(now_ms).value_or(now_ms - reading->received_ms);
             if (!newest || age < *newest)
                 newest = age;
         }

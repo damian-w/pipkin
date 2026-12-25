@@ -171,11 +171,13 @@ bool changing(const Window& window, uint64_t now_ms);
 bool metered(const Window& window);
 // Metered, uncapped or not started: enough to show the window.
 bool usable(const Window& window);
+// Session, weekly and banked, with null entries for groups that have no visible reading.
+std::array<const Freshness*, 3> visible_readings(const ProviderData& provider);
 // Restarts the page reveal.
 void view_changed(State& state, uint64_t now_ms);
-// Applies one record without its line ending, which LineReader strips; a rejected record
-// changes nothing.
-bool ingest(State& state, std::string_view line, uint64_t now_ms);
+// Applies one record without its line ending. Unchanged heartbeats and task reports can
+// refresh deadlines without changing displayed content. A rejected record changes nothing.
+bool ingest(State& state, std::string_view line, uint64_t now_ms, bool* content_changed = nullptr);
 // Partial counts observed recently by the synchronized clock; anything else shows no tasks.
 bool tasks_current(const Tasks& tasks, uint64_t now_ms);
 // Tasks alone never make a provider visible.
@@ -193,7 +195,7 @@ void start_boot(State& state, uint64_t now_ms);
 // Finish after both the intro and the first reading.
 std::optional<uint64_t> boot_finish_ms(const Boot& boot);
 void idle(State& state, uint64_t now_ms);
-// Observation age when known, otherwise time since receipt; none before the first reading.
+// Newest visible reading's observation age, falling back to time since receipt for dimming.
 std::optional<uint64_t> newest_reading_age_ms(const State& state, uint64_t now_ms);
 uint8_t backlight_level(const State& state, uint64_t now_ms);
 

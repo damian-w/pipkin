@@ -76,6 +76,39 @@ void state_and_merge() {
     assert(!feed.send(patch + "1800000640 session=no_cap", 650000));
 }
 
+void full_snapshot_freshness() {
+    Feed feed;
+    feed.clock();
+    const auto& data = feed.state.providers[0];
+    const std::string full = "kind=usage provider=codex mode=full account=sample-a observed=";
+    assert(feed.send(snapshot));
+    assert(feed.send("kind=app provider=codex state=available"));
+    assert(feed.send(patch + "1800000020 banked=2", 20000));
+
+    // A full omission must pass ordering checks even for the last group in the record.
+    assert(!feed.send(full + "1800000010 session=no_cap weekly=null", 20000));
+    assert(data.session.used_tenths == 640 && data.weekly.used_tenths == 220);
+    assert(data.banked_resets == 2 && data.session.freshness.received_ms == 0);
+
+    assert(feed.send(full + "1800000030 session=no_cap weekly=null", 31000));
+    assert(data.app == AppState::Available && data.session.state == AllowanceState::NoCap);
+    assert(data.weekly.state == AllowanceState::Unknown && !data.banked_resets);
+    for (const auto* reading :
+         {&data.session.freshness, &data.weekly.freshness, &data.banked_freshness}) {
+        assert(reading->received_ms == 31000 && reading->observation_age_ms(31000) == 1000);
+        assert(reading->last_observed_unix == epoch + 30);
+    }
+    // A missing timestamp on the next clear must not erase any prior watermark.
+    assert(feed.send(full + "null", 32000));
+    for (const auto* field : {"session=null", "weekly=null", "banked=null"})
+        assert(!feed.send(patch + "1800000029 " + field, 32000));
+    assert(feed.send("kind=clock unix=1800000030 tz=480", 33000));
+    assert(feed.send(full + "1800000030 session=no_cap weekly=not_started weekly_id=w banked=1",
+                     33000));
+    for (const auto* reading : visible_readings(data))
+        assert(reading && reading->observation_age_ms(33000) == 3000);
+}
+
 void accounts_and_ordering() {
     Feed feed;
     feed.clock();
@@ -733,6 +766,50 @@ void backlight() {
     assert(backlight_level(feed.state, fresh) == 100);
 }
 
+void visible_reading_ages() {
+    Feed feed;
+    feed.clock();
+    const auto& data = feed.state.providers[0];
+    assert(feed.send("kind=usage provider=codex mode=full account=sample-a observed=1800000000 "
+                     "weekly=metered weekly_id=w weekly_used=200"));
+    assert(feed.send(patch + "1800000360 weekly=metered weekly_id=w weekly_used=250", 360000));
+    const auto [session, weekly, banked] = visible_readings(data);
+    assert(!session && !banked && weekly == &data.weekly.freshness);
+    assert(data.session.freshness.known_stale(360000) && !weekly->known_stale(360000));
+    assert(newest_reading_age_ms(feed.state, 360000) == 0);
+
+    // Unsupported windows and zero balances cannot brighten an old weekly reading.
+    assert(feed.send(patch + "1800000960 session=unsupported banked=0", 960000));
+    assert(newest_reading_age_ms(feed.state, 960000) == 600000);
+    assert(backlight_level(feed.state, 960000) == kDimLevel);
+    assert(feed.send(patch + "1800000960 banked=1", 960000));
+    assert(newest_reading_age_ms(feed.state, 960000) == 0);
+    assert(backlight_level(feed.state, 960000) == 100);
+    assert(feed.send(patch + "1800000960 banked=0 weekly=null", 960000));
+    assert(!newest_reading_age_ms(feed.state, 960000));
+}
+
+void banked_backlight() {
+    Feed feed;
+    feed.clock();
+    assert(feed.send("kind=usage provider=codex mode=full account=sample-a observed=1800000000 "
+                     "banked=2"));
+    const auto& data = feed.state.providers[0];
+    const auto [session, weekly, banked] = visible_readings(data);
+    assert(!session && !weekly && banked == &data.banked_freshness);
+    constexpr uint64_t dim = kStaleAfterMs + kDimAfterStaleMs;
+    constexpr uint64_t off = kStaleAfterMs + kOffAfterStaleMs;
+    for (uint64_t now = 0; now <= off; now += 30000) {
+        assert(feed.send("kind=host state=awake", now));
+        assert(newest_reading_age_ms(feed.state, now) == now);
+        assert(backlight_level(feed.state, now) == (now < dim ? 100 : now < off ? kDimLevel : 0));
+    }
+    // Unknown observation time can use receipt age for power without reporting it as stale.
+    assert(feed.send(patch + "null banked=3", off));
+    assert(newest_reading_age_ms(feed.state, off + dim) == dim);
+    assert(!banked->known_stale(off + dim));
+}
+
 void host_power_backlight() {
     Feed feed;
     feed.clock();
@@ -768,6 +845,17 @@ void host_power_backlight() {
     assert(noisy.send(snapshot, kHostPresenceMs));
     assert(backlight_level(noisy.state, kHostPresenceMs) == 0);
     assert(noisy.state.host == HostState::Awake);
+
+    // Host and usage records can arrive in a single read and share a receipt time.
+    bool changed = false;
+    assert(ingest(noisy.state, "state=awake kind=host v=2", kHostPresenceMs, &changed));
+    assert(changed); // Recovery from host timeout.
+    assert(ingest(noisy.state, "state=awake kind=host v=2", kHostPresenceMs, &changed));
+    assert(!changed);
+    assert(!ingest(noisy.state, "v=2 kind=host state=bad", kHostPresenceMs, &changed));
+    assert(!changed);
+    assert(ingest(noisy.state, "v=2 " + snapshot, kHostPresenceMs, &changed));
+    assert(changed);
 }
 
 // Task records stay apart from allowance, liveness and visibility.
@@ -960,6 +1048,7 @@ void demo_reel() {
 
 int main() {
     state_and_merge();
+    full_snapshot_freshness();
     accounts_and_ordering();
     reject_invalid_packets();
     clock_freshness_and_liveness();
@@ -977,6 +1066,8 @@ int main() {
     status_closes_when_idle();
     boot_sequence();
     backlight();
+    visible_reading_ages();
+    banked_backlight();
     host_power_backlight();
     unsequenced_senders();
     task_counts();

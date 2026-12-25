@@ -90,7 +90,7 @@ v=2 kind=app seq=3 provider=codex state=available
 ```
 
 Host states are `awake`, `asleep`, and `disconnected`. Only an explicit,
-reliable host power report may request the sleep overlay. An `awake` report
+reliable host power report may put the display to sleep. An `awake` report
 counts as a genuine liveness observation for 60 seconds; expiration means
 liveness is unconfirmed and does not request sleep or declare a disconnect.
 Usage messages never refresh that timer. An accepted packet establishes
@@ -183,9 +183,9 @@ not be converted into a numeric remaining allowance. `_id` identifies the source
 allowance window and uses the same bounded alphabet as `account`. `_reset`
 is an epoch second within the clock bounds; `_seconds` is an authoritative
 duration from 1 through 31622400 seconds. Optional values may be `null`.
-Window labels must use supplied duration rather than infer a plan entitlement;
-the display names the usual 5-hour session and 7-day week simply "Session" and
-"Weekly", and spells out any other supplied duration.
+The display names the usual 5-hour session and 7-day week simply "Session" and
+"Weekly". For other supplied durations it adds the largest exact unit of days,
+hours, minutes or seconds. For example, 5,400 seconds appears as "Session / 90m".
 
 Before Claude's first message, a confirmed idle session is sent as
 `session=not_started session_id=current session_seconds=18000`, without
@@ -266,9 +266,10 @@ Sizes and distances are layout pixels, which the 4-inch display draws 4/3 larger
 Current task counts appear as 6-pixel dots right-aligned on the provider name row
 of Overview and each provider page: one per observed task, working (blue), then
 needing attention (amber), then blocked (red). Above six tasks, each status shows
-one dot and its count. The wall-clock time appears on status/About and the sleep
-overlay. Losing a provider's readings returns its
-page to Overview. A saved page preference may wait for initial data.
+one dot and its count. When space is tight, the reset balance and warning move
+to a second line below the provider name and tasks. The wall-clock time appears
+on status/About. Losing a provider's readings returns its page to Overview.
+A saved page preference may wait for initial data.
 
 Horizontal swipes need 60 pixels of movement, at least twice the vertical
 movement; taps allow 12 pixels of drift from the starting point in either axis.
@@ -283,11 +284,15 @@ screen only wakes it.
 
 Only changes to the selected normal page are persisted. Page entry and touch
 times use the monotonic clock. Gauges animate for 650 ms after page changes or
-reading changes; animation does not alter stored usage. Sleep temporarily
-covers the selected page without changing it.
+reading changes. Animation does not alter stored usage. Sleep fades the screen
+to black and leaves the selected page unchanged.
 
 Status shows firmware version, Git revision, host connection and reading ages.
 Firmware metadata is supplied locally and cannot be set by usage packets. Missing
-metadata remains unknown. Source observation age and packet receipt age are
-separate; an unknown observation age must not be described as fresh because a
-packet just arrived. Percentages, resets, clock anchors and countdowns are volatile.
+metadata remains unknown. Only usable windows and positive reset balances count
+as readings. Omitted and unsupported groups retain timestamps for ordering.
+If any visible reading is stale, Status names the oldest stale group and shows
+its age. Otherwise it uses the weekly reading, then the session, then a positive
+balance. "Read" means source observation age. "Received" means time since receipt
+when the source age is unknown. Percentages, resets, clock anchors and countdowns
+are volatile.

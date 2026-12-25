@@ -140,7 +140,7 @@ bool current_epoch(const Packet& packet, const State& state) {
            epoch == state.clock.observation_epoch;
 }
 
-bool window(const Packet& packet, bool session, Window& result, const Window& previous,
+bool window(const Packet& packet, bool session, Window& result, bool full,
             std::optional<int64_t> observed, const State& state, uint64_t now_ms) {
     const auto status = packet.get(session ? "session" : "weekly");
     const auto id = packet.get(session ? "session_id" : "weekly_id");
@@ -148,12 +148,14 @@ bool window(const Packet& packet, bool session, Window& result, const Window& pr
     const auto reset = packet.get(session ? "session_reset" : "weekly_reset");
     const auto seconds = packet.get(session ? "session_seconds" : "weekly_seconds");
     const bool details = id || used || reset || seconds;
-    if (!status)
+    // Omitting a group in a full snapshot is an observed clear. Patches leave it alone.
+    if (!status && !full)
         return !details;
+    const Window previous = result;
     result = Window{};
     if (!freshness(result.freshness, previous.freshness, observed, state, now_ms))
         return false;
-    if (status == "null")
+    if (!status || status == "null")
         return !details;
     if (status == "metered")
         result.state = AllowanceState::Metered;
@@ -222,24 +224,18 @@ bool usage(const Packet& packet, State& state, uint64_t now_ms) {
     const auto now = unix_now(state, now_ms);
     if (now && observed && *observed > *now + 30)
         return false;
-    const ProviderData previous = same_account ? data : ProviderData{};
-    if (mode == "full") {
+    if (!same_account)
         data = ProviderData{};
-        if (!freshness(data.session.freshness, previous.session.freshness, observed, state,
-                       now_ms) ||
-            !freshness(data.weekly.freshness, previous.weekly.freshness, observed, state, now_ms) ||
-            !freshness(data.banked_freshness, previous.banked_freshness, observed, state, now_ms))
-            return false;
-        data.app = previous.app;
-    }
     data.account = account_id;
-    if (!window(packet, true, data.session, previous.session, observed, state, now_ms) ||
-        !window(packet, false, data.weekly, previous.weekly, observed, state, now_ms))
+    const bool full = mode == "full";
+    if (!window(packet, true, data.session, full, observed, state, now_ms) ||
+        !window(packet, false, data.weekly, full, observed, state, now_ms))
         return false;
     const auto banked = packet.get("banked");
-    if (banked) {
+    if (full || banked) {
+        const auto previous = data.banked_freshness;
         data.banked_resets.reset();
-        if (!freshness(data.banked_freshness, previous.banked_freshness, observed, state, now_ms) ||
+        if (!freshness(data.banked_freshness, previous, observed, state, now_ms) ||
             !nullable<uint32_t>(banked, 0, 1000000, data.banked_resets))
             return false;
     }
@@ -285,8 +281,8 @@ bool tasks(const Packet& packet, State& state, uint64_t now_ms) {
     return true;
 }
 
-bool apply(const Packet& packet, State& state, uint64_t sequence, uint64_t now_ms) {
-    const auto kind = packet.get("kind");
+bool apply(const Packet& packet, std::string_view kind, State& state, uint64_t sequence,
+           uint64_t now_ms) {
     if (kind == "usage")
         return usage(packet, state, now_ms);
     if (kind == "tasks")
@@ -364,11 +360,14 @@ bool apply(const Packet& packet, State& state, uint64_t sequence, uint64_t now_m
 
 } // namespace
 
-bool ingest(State& state, std::string_view line, uint64_t now_ms) {
+bool ingest(State& state, std::string_view line, uint64_t now_ms, bool* content_changed) {
     Packet packet;
     uint64_t sequence = 0;
     if (!tokenize(line, packet) || packet.get("v") != PIPKIN_PROTOCOL ||
         now_ms < state.last_received_ms)
+        return false;
+    const auto kind = packet.get("kind");
+    if (!kind)
         return false;
     // Sequence is optional so stateless senders need no identify round trip; usage ordering is
     // enforced independently by per-group observation watermarks.
@@ -383,7 +382,7 @@ bool ingest(State& state, std::string_view line, uint64_t now_ms) {
         next.host_received_ms.reset();
     }
     next.transport_connected = true;
-    if (!apply(packet, next, sequence, now_ms))
+    if (!apply(packet, *kind, next, sequence, now_ms))
         return false;
     const auto lost = [&](Page page, Provider provider) {
         return state.page == page && provider_visible(state, provider) &&
@@ -398,6 +397,22 @@ bool ingest(State& state, std::string_view line, uint64_t now_ms) {
     if (sequenced)
         next.last_sequence = sequence;
     next.last_received_ms = now_ms;
+    if (content_changed) {
+        // Repeated reports still advance timestamps and sequence numbers. A reconnect or
+        // newly current task list must redraw even if its counts are unchanged.
+        *content_changed = true;
+        if (kind == "host" && next.host == HostState::Awake && host_alive(state, now_ms))
+            *content_changed = false;
+        if (kind == "tasks" && state.transport_connected) {
+            const auto same = [now_ms](const Tasks& a, const Tasks& b) {
+                return a.working == b.working && a.attention == b.attention &&
+                       a.blocked == b.blocked &&
+                       tasks_current(a, now_ms) == tasks_current(b, now_ms);
+            };
+            *content_changed = !std::equal(state.tasks.begin(), state.tasks.end(),
+                                           next.tasks.begin(), same);
+        }
+    }
     state = next;
     return true;
 }

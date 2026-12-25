@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -12,19 +14,23 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Core, render, hardware and packaging checks
         run: scripts/check.sh
 
   firmware:
     runs-on: ubuntu-24.04
-    container: espressif/idf:v5.4.2
+    container: espressif/idf:v5.4.5@sha256:37aa8dd680b6ed4b9865b9e64f755d57fc1bda542a213932443217a7596aefa7
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Build and package
         shell: bash
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          test "$(git -C "$IDF_PATH" rev-parse HEAD)" = "f5c3654a1c2d2a01f7f67def7a0dc48e691f63c0"
+          test "$(git -C "$IDF_PATH" rev-parse HEAD)" = "5e2c8faca4791cfcd64457a26109ab64b2c7dfc4"
           . "$IDF_PATH/export.sh"
           idf.py set-target esp32
           idf.py build
@@ -39,7 +45,7 @@ jobs:
           python3 -B scripts/package_firmware.py "${tag[@]}" --build-dir build --build-dir build-es3c40p \
             --demo-build-dir build-demo --demo-build-dir build-es3c40p-demo --output-dir dist
       - if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: firmware
           path: dist/
@@ -53,12 +59,19 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: firmware
           path: dist/
-      - name: Verify assets
-        run: cd dist && sha256sum --check SHA256SUMS
+      - name: Verify every asset before publishing
+        shell: bash
+        working-directory: dist
+        run: |
+          # Match the packager's sorted list and reject unlisted files in dist/*.
+          export LC_ALL=C
+          for file in *; do
+            [[ "$file" == SHA256SUMS ]] || sha256sum -- "$file"
+          done | diff -u SHA256SUMS -
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}

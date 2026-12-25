@@ -268,14 +268,14 @@ void navigation_and_overlays() {
     assert(selected_page(feed.state) == Page::Claude);
     tap(feed.state, 300, 215, 2500);
     assert(selected_page(feed.state) == Page::Overview);
-    tap(feed.state, 160, 215, 2600);
+    tap(feed.state, kLayoutWidth / 2, 215, 2600);
     assert(selected_page(feed.state) == Page::Codex);
-    tap(feed.state, 319, 239, 2700);
+    tap(feed.state, kLayoutWidth - 1, 239, 2700);
     assert(selected_page(feed.state) == Page::Claude);
     const auto revision = feed.state.view_revision;
-    tap(feed.state, 320, 239, 2800);
+    tap(feed.state, kLayoutWidth, 239, 2800);
     tap(feed.state, -1, 215, 2800);
-    tap(feed.state, 159, 207, 2800);
+    tap(feed.state, kLayoutWidth / 2 - 1, kNavigationTop - 1, 2800);
     assert(selected_page(feed.state) == Page::Claude);
     assert(feed.state.view_revision == revision && feed.state.page_entered_ms == 2700);
     assert(feed.send("kind=host state=asleep", 3000));

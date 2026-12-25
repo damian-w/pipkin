@@ -31,12 +31,13 @@ def esp_image(payload, chip_id=0):
     return data + hashlib.sha256(data).digest()
 
 
-def application(version="1.0.0", revision=REVISION, board="esp32-2432s028r", chip_id=0):
+def application(version="1.0.0", revision=REVISION, board="esp32-2432s028r", chip_id=0,
+                sdk_version=PACKAGER.SDK_VERSION):
     description = bytearray(256)
     struct.pack_into("<I", description, 0, 0xABCD5432)
     description[16:48] = version.encode().ljust(32, b"\0")
     description[48:80] = b"pipkin".ljust(32, b"\0")
-    description[112:144] = b"v5.4.2".ljust(32, b"\0")
+    description[112:144] = sdk_version.encode("ascii").ljust(32, b"\0")
     return esp_image(bytes(description) + revision[:12].encode() + b"\0" + board.encode() + b"\0", chip_id)
 
 
@@ -180,6 +181,10 @@ class PackagingTest(unittest.TestCase):
         (self.build / "pipkin.bin").write_bytes(application(version="1.0.1"))
         self.rejected("firmware version")
 
+    def test_rejects_stale_sdk(self):
+        (self.build / "pipkin.bin").write_bytes(application(sdk_version="v5.4.2"))
+        self.rejected("expected ESP-IDF")
+
     def test_rejects_stale_application(self):
         (self.build / "pipkin.bin").write_bytes(application(revision="f" * 40))
         self.rejected("source revision")
@@ -234,6 +239,15 @@ class PackagingTest(unittest.TestCase):
     def test_rejects_build_path_escape(self):
         self.config["app"]["file"] = "../pipkin.bin"
         self.rejected("inside the build directory")
+
+    def test_rejects_demo_image_outside_build_directory(self):
+        demo = self.demo_build()
+        image = demo / "pipkin.bin"
+        image.rename(self.root / "pipkin.bin")
+        image.symlink_to("../pipkin.bin")
+        with self.assertRaisesRegex(ValueError, "demo: image must be inside the build directory"):
+            self.package(demo=[demo])
+        self.assertFalse(self.output.exists())
 
     def test_4_inch_board_adds_its_own_manifest_and_images(self):
         large = self.large_build()

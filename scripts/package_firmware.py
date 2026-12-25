@@ -15,7 +15,7 @@ import subprocess
 from pathlib import Path
 
 
-SDK_VERSION = "v5.4.2"
+SDK_VERSION = "v5.4.5"
 FLASH_SETTINGS = {"flash_mode": "dio", "flash_freq": "40m", "flash_size": "4MB"}
 EXPECTED_PARTITIONS = [
     (1, 2, 0x9000, 0x6000, "nvs", 0),
@@ -101,6 +101,16 @@ def validate_application(data, version, revision, board, name="application"):
             f"{name}: compiled board profile differs from main/board.h; rebuild first")
 
 
+def read_image(build_dir, relative_path, filename, maximum_size, role):
+    path = (build_dir / relative_path).resolve()
+    require(path.is_relative_to(build_dir), f"{role}: image must be inside the build directory")
+    require(path.name == filename, f"{role}: unexpected image filename")
+    with path.open("rb") as image:
+        data = image.read(maximum_size + 1)
+    require(0 < len(data) <= maximum_size, f"{role}: image does not fit its flash region")
+    return data
+
+
 def demo_application(build_dir, version, revision):
     """A demo reel build (-DPIPKIN_DEMO=ON), which pipkin flash --demo writes in place of the
     board's application. It is versioned <version>-demo and stays out of the manifests.
@@ -111,8 +121,7 @@ def demo_application(build_dir, version, revision):
     require(project["project_name"] == "pipkin" and target in BOARDS,
             "demo: expected a pipkin build for a supported board")
     require(project["project_version"] == f"{version}-demo", "demo: build version differs from the release")
-    data = (build_dir / "pipkin.bin").read_bytes()
-    require(0 < len(data) <= 0x100000, "demo: image does not fit its flash region")
+    data = read_image(build_dir, "pipkin.bin", "pipkin.bin", 0x100000, "demo")
     board = BOARDS[target]
     validate_image(data, "demo", board["chip_id"])
     validate_application(data, f"{version}-demo", revision, board["board"], "demo")
@@ -188,12 +197,8 @@ def board_build(build_dir, revision, tag):
         offset = int(description["offset"], 0)
         require(offset == expected_offset, f"{role}: offset differs from the initial flash layout")
         require(description["encrypted"] == "false", f"{role}: encrypted image is unsupported")
-        path = (build_dir / description["file"]).resolve()
-        require(path.is_relative_to(build_dir), f"{role}: image must be inside the build directory")
-        require(path.name == filename, f"{role}: unexpected image filename")
         flash_files[offset] = description["file"]
-        data = path.read_bytes()
-        require(0 < len(data) <= maximum_size, f"{role}: image does not fit its flash region")
+        data = read_image(build_dir, description["file"], filename, maximum_size, role)
         if role == "partition-table":
             validate_partitions(data)
         else:

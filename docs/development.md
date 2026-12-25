@@ -26,9 +26,9 @@ for board detection, selecting a port or version, reinstalling and USB recovery.
 
 ### Build firmware from source
 
-Pipkin builds with ESP-IDF **v5.4.2** (commit
-`f5c3654a1c2d2a01f7f67def7a0dc48e691f63c0`). Follow
-[Espressif's setup guide](https://docs.espressif.com/projects/esp-idf/en/v5.4.2/esp32/get-started/index.html),
+Pipkin builds with ESP-IDF **v5.4.5** (commit
+`5e2c8faca4791cfcd64457a26109ab64b2c7dfc4`). Follow
+[Espressif's setup guide](https://docs.espressif.com/projects/esp-idf/en/v5.4.5/esp32/get-started/index.html),
 install the `esp32` and `esp32s3` tools, activate the SDK environment, then run these
 from the repository root; the ESP-IDF target selects the board. For the 2.8-inch CYD:
 
@@ -71,12 +71,18 @@ scripts/check.sh
 accept every packet in it, so the two sides of the protocol cannot drift apart. After an
 intended protocol change, regenerate the fixture in the CLI repository and copy it here.
 
-The checks run the renderer and board helpers for both boards. CI also builds the
-firmware for both boards on every push and pull request. Pushing a `v*` tag that
+The checks run the core, renderer and board helpers for both boards. CI builds
+normal and demo firmware for both boards on pull requests, pushes to `main` and
+version tags. Pushing a `v*` tag that
 matches `PROJECT_VER` in `CMakeLists.txt` also packages the firmware and creates a
 draft release. The CYD keeps the release's original asset names, `firmware.json`
 and its images, which every 2.x CLI reads; the ES3C40P's are
 `firmware-es3c40p.json` and images ending `-es3c40p`, which CLI 2.1 and later use.
+
+Dependabot checks GitHub Actions weekly. For an ESP-IDF update, verify the
+upstream tag's commit and the Docker Hub image digest in the CI workflow. Update
+the SDK version in CMake, the packager, this guide and `assets/NOTICE.md` together.
+Check all four builds and the packaged notices before publishing a release.
 
 ## Layout
 
